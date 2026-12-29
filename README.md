@@ -1,6 +1,6 @@
 # mdvr-vss-mcp
 
-Two MCP servers (stdio, Node >= 18) for MDVR video platforms:
+Two MCP servers (stdio or HTTP, Node >= 18) for MDVR video platforms:
 
 | Bin | Platform |
 |---|---|
@@ -37,6 +37,13 @@ Example MCP config:
   }
 }
 ```
+
+### HTTP mode
+
+Set `HOWEN_VSS_HTTP_PORT` or `MEITRACK_MS03_HTTP_PORT` to serve MCP (Streamable HTTP, stateless) on
+`http://127.0.0.1:<port>/mcp` instead of stdio. There is no login, so it listens on loopback only and refuses
+requests with another `Host` or any `Origin`. Put a gateway that authenticates callers in front of it, in the same pod.
+One process then serves every agent and shares the platform logins.
 
 ## Where servers come from
 
@@ -90,7 +97,7 @@ Read tools:
 - `vss_device_status`
 - `vss_alarm_history`: bounded Alarm Record history, with explicit storage alarm levels when present.
 - `vss_evidence_files`: Alarm Evidence files (video/image metadata and server `downUrl`) for one device and time range, filterable by alarm type, paged with `next_page`. Read-only; never creates download tasks.
-- `vss_get_device_setting`
+- `vss_get_device_setting`: fields that look like passwords are returned as `***`.
 
 Write tools (only when `HOWEN_VSS_ALLOW_WRITE=1`, each call needs `confirm=true`):
 - `vss_set_device_setting`
