@@ -12,11 +12,13 @@
 //   HOWEN_VSS_KEEP_PORT=1     keep the :9965 port from the database URL (default: drop it and use HTTPS 443)
 //   HOWEN_VSS_ALLOW_WRITE=1   enables add/modify/remove/set tools (default: read-only)
 //   HOWEN_VSS_TIMEOUT_MS      per-request timeout (default 20000)
+//   HOWEN_VSS_HTTP_PORT   serve MCP over HTTP on 127.0.0.1:<port>/mcp instead of stdio
 
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
+import { serveHttp } from "./http.mjs";
 
-const VERSION = "0.5.0";
+const VERSION = "0.7.0";
 const PREFIX = "HOWEN_VSS";
 // CLUSTERS / ORDER are mutated in place on reload so tool schemas that reference ORDER stay current.
 const CLUSTERS = {};
@@ -158,9 +160,14 @@ async function post(url, body) {
   } finally { clearTimeout(t); }
 }
 
+const logins = new Map(); // key -> login in progress, shared by concurrent calls
 async function token(key, force = false) {
   const hit = tokens.get(key);
   if (!force && hit && hit.exp > Date.now()) return hit.token;
+  if (!logins.has(key)) logins.set(key, login(key).finally(() => logins.delete(key)));
+  return logins.get(key);
+}
+async function login(key) {
   const c = cfg(key);
   if (!c.user || !c.pass) {
     throw new Error(`cluster ${key}: credentials not configured (${PREFIX}_${key.toUpperCase()}_USER / _PASSWORD or CameraAccess in the database)${loadError ? ` - ${loadError}` : ""}`);
@@ -252,6 +259,45 @@ function alarmRange(start, end) {
   };
   const a = parse(start), b = parse(end);
   if (a > b || b - a > 31 * 86400000) throw new Error("start must be <= end and range must be at most 31 days");
+}
+
+// Alarm Evidence Search (Howen VSS Web API V2.8.0R1, section 3.24). Pure helpers exported for tests.
+export function evidenceAlarmTypes(value) {
+  if (value === undefined || value === null || value === "") return [];
+  const list = typeof value === "string" ? value.split(",").map((s) => s.trim()) : value;
+  if (!Array.isArray(list) || list.length > 50 || !list.every((t) => /^\d+$/.test(String(t)))) throw new Error("alarm_types must be a list of numeric alarm types");
+  return list.map(Number);
+}
+// Accept only the documented shapes (data array, or data.dataList with optional totalCount); anything else is an error,
+// so an unknown envelope is never reported as "no files".
+export function evidenceRows(data) {
+  if (Array.isArray(data)) return { rows: data, total_count: null };
+  if (data && Array.isArray(data.dataList)) {
+    const raw = data.totalCount ?? data.total;
+    const total = raw === undefined || raw === null || raw === "" ? NaN : Number(raw);
+    return { rows: data.dataList, total_count: Number.isInteger(total) && total >= 0 ? total : null };
+  }
+  throw new Error("unexpected Evidence response: expected data array or data.dataList");
+}
+const FILE_TYPES = { 1: "normal video", 2: "alarm video", 3: "normal image", 4: "alarm image" };
+export function evidenceFile(r) {
+  return {
+    alarm_guid: r.alarmGuid ?? null, guid: r.guid ?? null, deviceID: r.deviceID ?? null, device_name: r.deviceName ?? null,
+    fleet_name: r.fleetName ?? null, alarm_type: r.alarmType ?? null, io_name: r.ioName ?? null,
+    file_type: r.fileType ?? null, file_type_name: FILE_TYPES[r.fileType] ?? null, channel: r.channel ?? null,
+    start_time: r.fileStartTime ?? null, stop_time: r.fileStopTime ?? null,
+    file_path: r.filePath ?? null, thumbnail: r.fileThumbnail ?? null, down_url: r.downUrl || null,
+    down_task_type: r.downTaskType ?? null, down_datetime: r.downDatetime ?? null,
+  };
+}
+
+// Device parameters can hold Wi-Fi, FTP or server passwords; tools never return credentials.
+const SECRET_KEY = /pass(word|wd)?|pwd|psw|secret/i;
+export function hideSecrets(v) {
+  if (Array.isArray(v)) return v.map(hideSecrets);
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) =>
+    [k, SECRET_KEY.test(k) && x !== null && x !== "" && typeof x !== "object" ? "***" : hideSecrets(x)]));
 }
 
 const clusterProp = { type: "string", enum: ORDER, description: "VSS cluster. Omit to search all configured clusters." };
@@ -359,7 +405,7 @@ const TOOLS = [
       const k = cluster || (await locate(deviceID)).cluster;
       const settingPara = Object.fromEntries((segments?.length ? segments : ["JTBASE", "SERVER", "VERSIONINFO"]).map((s) => [s, ""]));
       const res = check(k, await api(k, "/vss/vehicle/getVehicleSetting.action", { deviceID: String(deviceID), settingPara, lang: "en" }), "getVehicleSetting");
-      return { cluster: k, deviceID: String(deviceID), settings: res.data };
+      return { cluster: k, deviceID: String(deviceID), settings: hideSecrets(res.data) };
     },
   },
   {
@@ -403,6 +449,37 @@ const TOOLS = [
         note: "Historical alarms only; no conclusion about current fault or recovery. All types searched when alarm_types is empty." };
     }
   },
+  {
+    name: "vss_evidence_files",
+    description: "Read Alarm Evidence files (Howen API 3.24 record/findRecords): alarm video/image metadata per alarm (alarmGuid), channel, file times and the downUrl the server returns. Times are UTC+7. Returns one bounded page; follow next_page until null before concluding a search is complete. Read-only: does not create upload/download tasks or change devices or evidence.",
+    inputSchema: { type: "object", properties: {
+      deviceID: devProp, cluster: clusterProp,
+      start: { type: "string", description: "Start UTC+7, YYYY-MM-DD HH:mm:ss" },
+      end: { type: "string", description: "End UTC+7, YYYY-MM-DD HH:mm:ss; maximum range 31 days" },
+      alarm_types: { type: "array", items: { type: "integer", minimum: 0 }, description: "Optional numeric VSS alarm types (e.g. [61]); omit for all types" },
+      page: { type: "integer", minimum: 1, default: 1 },
+      page_size: { type: "integer", minimum: 1, maximum: 100, default: 50 }
+    }, required: ["deviceID", "start", "end"] },
+    readOnly: true,
+    async run({ deviceID, cluster, start, end, alarm_types = [], page = 1, page_size = 50 }) {
+      if (typeof deviceID !== "string" || !/^\d+$/.test(deviceID)) throw new Error("deviceID must be one numeric device number");
+      alarmRange(start, end);
+      if (!Number.isInteger(page) || page < 1 || !Number.isInteger(page_size) || page_size < 1 || page_size > 100) throw new Error("invalid pagination");
+      const types = evidenceAlarmTypes(alarm_types);
+      const { cluster: k, device } = await locate(deviceID, cluster);
+      const deviceNo = String(device.deviceno ?? deviceID);
+      const body = { pageNum: page, pageSize: page_size, beginTime: start, endTime: end, deviceIdList: [deviceNo] };
+      if (types.length) body.alarmTypeList = types;
+      const res = await api(k, "/vss/record/findRecords.action", body);
+      if (String(res.status) !== "10025") check(k, res, "record/findRecords");
+      const { rows, total_count } = evidenceRows(String(res.status) === "10025" ? [] : res.data);
+      const files = rows.map(evidenceFile);
+      const next_page = (total_count !== null ? page * page_size < total_count : files.length === page_size) ? page + 1 : null;
+      return { cluster: k, deviceID: deviceNo, plate: device.plateno || device.devicename, start, end, timezone: "UTC+7",
+        alarm_types: types, page, page_size, count: files.length, total_count, next_page, files,
+        note: "Match files to an alarm by alarm_guid. Use only down_url returned by the server; it may need the VSS session or be unavailable until the evidence upload finishes." };
+    }
+  },
   // ---------------- write tools (only listed when HOWEN_VSS_ALLOW_WRITE=1) ----------------
   {
     name: "vss_set_device_setting",
@@ -431,7 +508,7 @@ const TOOLS = [
       const res = check(k, await api(k, "/vss/vehicle/apiVehicleSetting.action", { deviceID: String(deviceID), settingPara: { [segment]: merged }, lang: "en" }), "apiVehicleSetting");
       let after = null;
       try { after = await read(); } catch (e) { after = `re-read failed: ${e.message}`; }
-      return { cluster: k, deviceID: String(deviceID), segment, changed: diff(before, after && typeof after === "object" ? after : merged, Object.keys(changes)), response: res.data ?? null, after };
+      return { cluster: k, deviceID: String(deviceID), segment, changed: diff(before, after && typeof after === "object" ? after : merged, Object.keys(changes)), response: hideSecrets(res.data ?? null), after: hideSecrets(after) };
     },
   },
   {
@@ -514,12 +591,16 @@ function diff(before, after, keys) {
 }
 const visibleTools = () => TOOLS.filter((t) => t.readOnly || ALLOW_WRITE);
 
-// ---------------- MCP JSON-RPC over stdio ----------------
-const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
-const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
-const fail = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+// ---------------- MCP JSON-RPC ----------------
+const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
+const fail = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
+const send = (m) => { if (m) process.stdout.write(JSON.stringify(m) + "\n"); };
 
-export async function handle(msg) {
+// stdio: write the response to stdout
+export async function handle(msg) { send(await respond(msg)); }
+
+// The response to one message, or undefined for a notification.
+export async function respond(msg) {
   const { id, method, params } = msg;
   if (id === undefined || id === null) return; // notifications
   if (method === "tools/list" || method === "tools/call") await loadClusters();
@@ -555,12 +636,14 @@ export async function handle(msg) {
   }
 }
 
-if (process.env.HOWEN_VSS_NO_STDIO !== "1") {
-const rl = createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try { msg = JSON.parse(line); } catch { return fail(null, -32700, "parse error"); }
-  handle(msg).catch((e) => fail(msg.id ?? null, -32603, e.message));
-});
+if (process.env.HOWEN_VSS_HTTP_PORT) {
+  serveHttp(respond, Number(process.env.HOWEN_VSS_HTTP_PORT));
+} else if (process.env.HOWEN_VSS_NO_STDIO !== "1") {
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return send(fail(null, -32700, "parse error")); }
+    handle(msg).catch((e) => send(fail(msg.id ?? null, -32603, e.message)));
+  });
 }
