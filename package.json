@@ -1,6 +1,6 @@
 {
   "name": "mdvr-vss-mcp",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "MCP servers (stdio or HTTP) for MDVR platforms: Howen VSS and Meitrack MS03. Servers and credentials from a database or env.",
   "type": "module",
   "bin": {
