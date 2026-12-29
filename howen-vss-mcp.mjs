@@ -12,11 +12,13 @@
 //   HOWEN_VSS_KEEP_PORT=1     keep the :9965 port from the database URL (default: drop it and use HTTPS 443)
 //   HOWEN_VSS_ALLOW_WRITE=1   enables add/modify/remove/set tools (default: read-only)
 //   HOWEN_VSS_TIMEOUT_MS      per-request timeout (default 20000)
+//   HOWEN_VSS_HTTP_PORT   serve MCP over HTTP on 127.0.0.1:<port>/mcp instead of stdio
 
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
+import { serveHttp } from "./http.mjs";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const PREFIX = "HOWEN_VSS";
 // CLUSTERS / ORDER are mutated in place on reload so tool schemas that reference ORDER stay current.
 const CLUSTERS = {};
@@ -158,9 +160,14 @@ async function post(url, body) {
   } finally { clearTimeout(t); }
 }
 
+const logins = new Map(); // key -> login in progress, shared by concurrent calls
 async function token(key, force = false) {
   const hit = tokens.get(key);
   if (!force && hit && hit.exp > Date.now()) return hit.token;
+  if (!logins.has(key)) logins.set(key, login(key).finally(() => logins.delete(key)));
+  return logins.get(key);
+}
+async function login(key) {
   const c = cfg(key);
   if (!c.user || !c.pass) {
     throw new Error(`cluster ${key}: credentials not configured (${PREFIX}_${key.toUpperCase()}_USER / _PASSWORD or CameraAccess in the database)${loadError ? ` - ${loadError}` : ""}`);
@@ -284,6 +291,15 @@ export function evidenceFile(r) {
   };
 }
 
+// Device parameters can hold Wi-Fi, FTP or server passwords; tools never return credentials.
+const SECRET_KEY = /pass(word|wd)?|pwd|psw|secret/i;
+export function hideSecrets(v) {
+  if (Array.isArray(v)) return v.map(hideSecrets);
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) =>
+    [k, SECRET_KEY.test(k) && x !== null && x !== "" && typeof x !== "object" ? "***" : hideSecrets(x)]));
+}
+
 const clusterProp = { type: "string", enum: ORDER, description: "VSS cluster. Omit to search all configured clusters." };
 const devProp = { type: "string", description: "Howen device number (deviceno), e.g. 001234567890" };
 
@@ -389,7 +405,7 @@ const TOOLS = [
       const k = cluster || (await locate(deviceID)).cluster;
       const settingPara = Object.fromEntries((segments?.length ? segments : ["JTBASE", "SERVER", "VERSIONINFO"]).map((s) => [s, ""]));
       const res = check(k, await api(k, "/vss/vehicle/getVehicleSetting.action", { deviceID: String(deviceID), settingPara, lang: "en" }), "getVehicleSetting");
-      return { cluster: k, deviceID: String(deviceID), settings: res.data };
+      return { cluster: k, deviceID: String(deviceID), settings: hideSecrets(res.data) };
     },
   },
   {
@@ -492,7 +508,7 @@ const TOOLS = [
       const res = check(k, await api(k, "/vss/vehicle/apiVehicleSetting.action", { deviceID: String(deviceID), settingPara: { [segment]: merged }, lang: "en" }), "apiVehicleSetting");
       let after = null;
       try { after = await read(); } catch (e) { after = `re-read failed: ${e.message}`; }
-      return { cluster: k, deviceID: String(deviceID), segment, changed: diff(before, after && typeof after === "object" ? after : merged, Object.keys(changes)), response: res.data ?? null, after };
+      return { cluster: k, deviceID: String(deviceID), segment, changed: diff(before, after && typeof after === "object" ? after : merged, Object.keys(changes)), response: hideSecrets(res.data ?? null), after: hideSecrets(after) };
     },
   },
   {
@@ -575,12 +591,16 @@ function diff(before, after, keys) {
 }
 const visibleTools = () => TOOLS.filter((t) => t.readOnly || ALLOW_WRITE);
 
-// ---------------- MCP JSON-RPC over stdio ----------------
-const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
-const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
-const fail = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+// ---------------- MCP JSON-RPC ----------------
+const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
+const fail = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
+const send = (m) => { if (m) process.stdout.write(JSON.stringify(m) + "\n"); };
 
-export async function handle(msg) {
+// stdio: write the response to stdout
+export async function handle(msg) { send(await respond(msg)); }
+
+// The response to one message, or undefined for a notification.
+export async function respond(msg) {
   const { id, method, params } = msg;
   if (id === undefined || id === null) return; // notifications
   if (method === "tools/list" || method === "tools/call") await loadClusters();
@@ -616,12 +636,14 @@ export async function handle(msg) {
   }
 }
 
-if (process.env.HOWEN_VSS_NO_STDIO !== "1") {
-const rl = createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try { msg = JSON.parse(line); } catch { return fail(null, -32700, "parse error"); }
-  handle(msg).catch((e) => fail(msg.id ?? null, -32603, e.message));
-});
+if (process.env.HOWEN_VSS_HTTP_PORT) {
+  serveHttp(respond, Number(process.env.HOWEN_VSS_HTTP_PORT));
+} else if (process.env.HOWEN_VSS_NO_STDIO !== "1") {
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return send(fail(null, -32700, "parse error")); }
+    handle(msg).catch((e) => send(fail(msg.id ?? null, -32603, e.message)));
+  });
 }

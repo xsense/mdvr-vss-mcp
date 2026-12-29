@@ -11,10 +11,12 @@
 //   MEITRACK_MS03_TZ_MINUTES  local time zone offset for inputs/outputs (default 420 = UTC+7)
 //   MEITRACK_MS03_ALLOW_WRITE=1   exposes ms03_add_device (default: read-only)
 //   MEITRACK_MS03_TIMEOUT_MS      per-request timeout (default 20000)
+//   MEITRACK_MS03_HTTP_PORT   serve MCP over HTTP on 127.0.0.1:<port>/mcp instead of stdio
 
 import { createInterface } from "node:readline";
+import { serveHttp } from "./http.mjs";
 
-const VERSION = "0.2.0";
+const VERSION = "0.4.0";
 const PREFIX = "MEITRACK_MS03";
 const CLUSTERS = {};
 const ORDER = []; // mutated in place so tool schemas referencing it stay current
@@ -149,9 +151,14 @@ async function get(base, path, params, timeout = TIMEOUT) {
   } finally { clearTimeout(t); }
 }
 
+const logins = new Map(); // key -> login in progress, shared by concurrent calls
 async function token(key, force = false) {
   const hit = tokens.get(key);
   if (!force && hit && hit.exp > Date.now()) return hit.token;
+  if (!logins.has(key)) logins.set(key, login(key).finally(() => logins.delete(key)));
+  return logins.get(key);
+}
+async function login(key) {
   const c = cfg(key);
   if (!c.user || !c.pass) throw new Error(`cluster ${key}: credentials not configured (${envPrefix(key)}_USER / _PASSWORD or CameraAccess in the database)${loadError ? ` - ${loadError}` : ""}`);
   const res = await get(c.url, "Login", { userid: c.user, password: c.pass });
@@ -397,12 +404,16 @@ const TOOLS = [
 ];
 const visibleTools = () => TOOLS.filter((t) => t.readOnly || ALLOW_WRITE);
 
-// ---------------- MCP JSON-RPC over stdio ----------------
-const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
-const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
-const fail = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+// ---------------- MCP JSON-RPC ----------------
+const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
+const fail = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
+const send = (m) => { if (m) process.stdout.write(JSON.stringify(m) + "\n"); };
 
-export async function handle(msg) {
+// stdio: write the response to stdout
+export async function handle(msg) { send(await respond(msg)); }
+
+// The response to one message, or undefined for a notification.
+export async function respond(msg) {
   const { id, method, params } = msg;
   if (id === undefined || id === null) return;
   if (method === "tools/list" || method === "tools/call") await loadClusters();
@@ -436,12 +447,14 @@ export async function handle(msg) {
   }
 }
 
-if (process.env.MEITRACK_MS03_NO_STDIO !== "1") {
+if (process.env.MEITRACK_MS03_HTTP_PORT) {
+  serveHttp(respond, Number(process.env.MEITRACK_MS03_HTTP_PORT));
+} else if (process.env.MEITRACK_MS03_NO_STDIO !== "1") {
   const rl = createInterface({ input: process.stdin });
   rl.on("line", (line) => {
     if (!line.trim()) return;
     let msg;
-    try { msg = JSON.parse(line); } catch { return fail(null, -32700, "parse error"); }
-    handle(msg).catch((e) => fail(msg.id ?? null, -32603, e.message));
+    try { msg = JSON.parse(line); } catch { return send(fail(null, -32700, "parse error")); }
+    handle(msg).catch((e) => send(fail(msg.id ?? null, -32603, e.message)));
   });
 }
